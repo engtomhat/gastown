@@ -211,14 +211,38 @@ func (d *Daemon) syncJsonlGitBackup() {
 // These contain structural data (dependencies, labels, config) that would be
 // lost if we only backed up the issues table. Wisp tables are excluded — they
 // contain high-volume ephemeral data handled by the Reaper Dog.
+//
+// The events table is NOT listed here: it is exported separately by
+// exportEventsSharded into one file per UTC day (see eventsShardDir).
 var supplementalTables = []string{
 	"comments",
 	"config",
 	"dependencies",
-	"events",
 	"labels",
 	"metadata",
 }
+
+// eventsShardDir is the per-database subdirectory holding the events table,
+// split into one {YYYY-MM-DD}.jsonl file per day of created_at.
+//
+// Before sharding, events went to a single {db}/events.jsonl ordered by its
+// UUID primary key, so every new event landed at a random offset and every
+// run rewrote the whole file. In hq that file reached 72 MB (GitHub warns at
+// 50 MB and rejects at 100 MB), and each 15-minute commit carried a fresh copy
+// of it — a 13-day push outage left a ~79 GB backlog that could not be pushed
+// at all (hq-a3giu). Day shards ordered by (created_at, id) are append-only in
+// practice: a run rewrites only today's shard, and past days dedupe in git.
+const eventsShardDir = "events"
+
+// eventsShardUnknown names the shard for rows whose created_at cannot be parsed.
+const eventsShardUnknown = "unknown"
+
+// backlogSquashThreshold is how many local commits may sit unpushed before the
+// next push collapses them into a single commit on top of the remote branch.
+// At the default 15-minute interval this is one day of snapshots. Pushing the
+// full backlog after a long outage can exceed what GitHub accepts in one push
+// (it closes the connection), so the backup would never catch up on its own.
+const backlogSquashThreshold = 96
 
 // exportDatabaseToJsonl exports the issues table (with optional scrub) and all
 // supplemental tables to JSONL files in {gitRepo}/{db}/ directory.
@@ -265,8 +289,125 @@ func (d *Daemon) exportDatabaseToJsonl(db, gitRepo, dataDir string, scrub bool) 
 		total += tn
 	}
 
-	d.logger.Printf("jsonl_git_backup: %s: exported %d records across %d tables", db, total, 1+len(supplementalTables))
+	// 3. Export events, sharded by day (non-fatal, like other supplemental tables).
+	tables := 1 + len(supplementalTables)
+	en, err := d.exportEventsSharded(db, dbDir, dataDir)
+	if err != nil {
+		d.logger.Printf("jsonl_git_backup: %s/events: export failed (non-fatal): %v", db, err)
+	} else {
+		total += en
+		tables++
+	}
+
+	d.logger.Printf("jsonl_git_backup: %s: exported %d records across %d tables", db, total, tables)
 	return total, nil
+}
+
+// exportEventsSharded exports the events table to {dbDir}/events/{YYYY-MM-DD}.jsonl,
+// one file per UTC day of created_at, rows ordered by (created_at, id). Shard
+// files for days that no longer have rows are removed, as is the legacy
+// single-file {dbDir}/events.jsonl. Returns the number of rows exported.
+func (d *Daemon) exportEventsSharded(db, dbDir, dataDir string) (int, error) {
+	query := fmt.Sprintf("SELECT * FROM `%s`.`events` ORDER BY created_at, id", db)
+	rows, err := d.queryRowsJSON(query, dataDir)
+	if err != nil {
+		return 0, err
+	}
+	shards, err := shardEventRows(rows)
+	if err != nil {
+		return 0, err
+	}
+	if err := writeEventShards(dbDir, shards); err != nil {
+		return 0, err
+	}
+	return len(rows), nil
+}
+
+// eventShardKey returns the day shard (YYYY-MM-DD) for a created_at value as
+// emitted by `dolt sql -r json` ("2026-11-22 00:23:27"), or eventsShardUnknown.
+func eventShardKey(createdAt string) string {
+	if len(createdAt) >= 10 {
+		if _, err := time.Parse("2006-01-02", createdAt[:10]); err == nil {
+			return createdAt[:10]
+		}
+	}
+	return eventsShardUnknown
+}
+
+// shardEventRows groups compacted JSON rows by the day of their created_at
+// field, preserving input order within each shard.
+func shardEventRows(rows []json.RawMessage) (map[string][]byte, error) {
+	shards := make(map[string][]byte)
+	for _, row := range rows {
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, row); err != nil {
+			return nil, fmt.Errorf("compacting JSON row: %w", err)
+		}
+		var meta struct {
+			CreatedAt string `json:"created_at"`
+		}
+		key := eventsShardUnknown
+		if err := json.Unmarshal(compact.Bytes(), &meta); err == nil {
+			key = eventShardKey(meta.CreatedAt)
+		}
+		shards[key] = append(append(shards[key], compact.Bytes()...), '\n')
+	}
+	return shards, nil
+}
+
+// writeEventShards writes each shard to {dbDir}/events/{key}.jsonl atomically,
+// skipping files whose content is unchanged, removes *.jsonl shards not present
+// in shards, and removes the legacy {dbDir}/events.jsonl.
+func writeEventShards(dbDir string, shards map[string][]byte) error {
+	dir := filepath.Join(dbDir, eventsShardDir)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("creating dir %s: %w", dir, err)
+	}
+
+	for key, data := range shards {
+		path := filepath.Join(dir, key+".jsonl")
+		if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, data) {
+			continue
+		}
+		if err := writeFileAtomic(path, data); err != nil {
+			return err
+		}
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", dir, err)
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".jsonl") {
+			continue
+		}
+		if _, keep := shards[strings.TrimSuffix(name, ".jsonl")]; !keep {
+			if err := os.Remove(filepath.Join(dir, name)); err != nil {
+				return fmt.Errorf("removing stale shard %s: %w", name, err)
+			}
+		}
+	}
+
+	legacy := filepath.Join(dbDir, "events.jsonl")
+	if err := os.Remove(legacy); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("removing legacy %s: %w", legacy, err)
+	}
+	return nil
+}
+
+// writeFileAtomic writes data to path via a temp file and rename.
+func writeFileAtomic(path string, data []byte) error {
+	tmpPath := path + ".tmp"
+	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
+		return fmt.Errorf("writing %s: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		os.Remove(tmpPath)
+		return fmt.Errorf("renaming %s: %w", tmpPath, err)
+	}
+	return nil
 }
 
 // exportTableToJsonl runs a query and writes the result as JSONL to {dir}/{table}.jsonl.
@@ -274,6 +415,31 @@ func (d *Daemon) exportDatabaseToJsonl(db, gitRepo, dataDir string, scrub bool) 
 // falling back to embedded mode (cmd.Dir=dataDir) if no server config is available.
 // Returns the number of records exported.
 func (d *Daemon) exportTableToJsonl(table, query, dir, dataDir string) (int, error) {
+	rows, err := d.queryRowsJSON(query, dataDir)
+	if err != nil {
+		return 0, err
+	}
+
+	var buf bytes.Buffer
+	for _, row := range rows {
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, row); err != nil {
+			return 0, fmt.Errorf("compacting JSON row: %w", err)
+		}
+		buf.Write(compact.Bytes())
+		buf.WriteByte('\n')
+	}
+
+	if err := writeFileAtomic(filepath.Join(dir, table+".jsonl"), buf.Bytes()); err != nil {
+		return 0, err
+	}
+	return len(rows), nil
+}
+
+// queryRowsJSON runs a query through `dolt sql -r json` and returns the rows.
+// Connects to the running Dolt server via --host/--port to get current committed data,
+// falling back to embedded mode (cmd.Dir=dataDir) if no server config is available.
+func (d *Daemon) queryRowsJSON(query, dataDir string) ([]json.RawMessage, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), jsonlExportTimeout)
 	defer cancel()
 
@@ -321,40 +487,18 @@ func (d *Daemon) exportTableToJsonl(table, query, dir, dataDir string) (int, err
 	if err := cmd.Run(); err != nil {
 		errMsg := strings.TrimSpace(stderr.String())
 		if errMsg != "" {
-			return 0, fmt.Errorf("%s: %s", err, errMsg)
+			return nil, fmt.Errorf("%s: %s", err, errMsg)
 		}
-		return 0, err
+		return nil, err
 	}
 
 	var result struct {
 		Rows []json.RawMessage `json:"rows"`
 	}
 	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
-		return 0, fmt.Errorf("parsing dolt output: %w", err)
+		return nil, fmt.Errorf("parsing dolt output: %w", err)
 	}
-
-	outPath := filepath.Join(dir, table+".jsonl")
-	tmpPath := outPath + ".tmp"
-
-	var buf bytes.Buffer
-	for _, row := range result.Rows {
-		var compact bytes.Buffer
-		if err := json.Compact(&compact, row); err != nil {
-			return 0, fmt.Errorf("compacting JSON row: %w", err)
-		}
-		buf.Write(compact.Bytes())
-		buf.WriteByte('\n')
-	}
-
-	if err := os.WriteFile(tmpPath, buf.Bytes(), 0644); err != nil {
-		return 0, fmt.Errorf("writing %s: %w", tmpPath, err)
-	}
-	if err := os.Rename(tmpPath, outPath); err != nil {
-		os.Remove(tmpPath)
-		return 0, fmt.Errorf("renaming %s: %w", tmpPath, err)
-	}
-
-	return len(result.Rows), nil
+	return result.Rows, nil
 }
 
 // commitAndPushJsonlBackup stages, commits, and pushes JSONL files if changed.
@@ -403,6 +547,13 @@ func (d *Daemon) commitAndPushJsonlBackup(gitRepo string, databases []string, co
 		if branch == "" {
 			branch = "main" // fallback
 		}
+		// A long push outage leaves a backlog too large to push in one go;
+		// collapse it first so the backup can catch up unattended (hq-a3giu).
+		if squashed, keptRef, err := squashBacklogIfNeeded(gitRepo, branch, backlogSquashThreshold); err != nil {
+			d.logger.Printf("jsonl_git_backup: backlog squash failed (pushing full history): %v", err)
+		} else if squashed > 0 {
+			d.logger.Printf("jsonl_git_backup: squashed %d unpushed commits into one (previous history kept at %s)", squashed, keptRef)
+		}
 		if err := d.runGitCmd(gitRepo, gitPushTimeout, "push", "origin", branch); err != nil {
 			return fmt.Errorf("git push: %w", err)
 		}
@@ -411,6 +562,100 @@ func (d *Daemon) commitAndPushJsonlBackup(gitRepo string, databases []string, co
 		d.logger.Printf("jsonl_git_backup: committed (no remote configured, skipping push): %s", msg)
 	}
 	return nil
+}
+
+// squashBacklogIfNeeded collapses unpushed commits into a single commit when
+// HEAD is more than threshold commits ahead of refs/remotes/origin/<branch>.
+//
+// The new commit has HEAD's tree and the remote-tracking commit as its only
+// parent, so the push that follows is a small fast-forward instead of the whole
+// backlog. The pre-squash HEAD is kept at refs/backup-backlog/<timestamp> so no
+// local history is lost. The branch is moved with a compare-and-swap update-ref,
+// and the index and work tree are untouched (the tree is identical).
+//
+// Returns the number of commits squashed (0 if nothing was done) and the ref
+// holding the previous history. Without a remote-tracking ref (never pushed)
+// it does nothing.
+func squashBacklogIfNeeded(gitRepo, branch string, threshold int) (int, string, error) {
+	remoteRef := "refs/remotes/origin/" + branch
+	if _, err := gitOutput(gitRepo, "rev-parse", "--verify", "--quiet", remoteRef+"^{commit}"); err != nil {
+		return 0, "", nil
+	}
+	out, err := gitOutput(gitRepo, "rev-list", "--count", remoteRef+"..HEAD")
+	if err != nil {
+		return 0, "", fmt.Errorf("counting unpushed commits: %w", err)
+	}
+	ahead, err := strconv.Atoi(out)
+	if err != nil {
+		return 0, "", fmt.Errorf("parsing rev-list count %q: %w", out, err)
+	}
+	if ahead <= threshold {
+		return 0, "", nil
+	}
+
+	oldHead, err := gitOutput(gitRepo, "rev-parse", "HEAD")
+	if err != nil {
+		return 0, "", fmt.Errorf("resolving HEAD: %w", err)
+	}
+	remoteHead, err := gitOutput(gitRepo, "rev-parse", remoteRef)
+	if err != nil {
+		return 0, "", fmt.Errorf("resolving %s: %w", remoteRef, err)
+	}
+
+	now := time.Now()
+	keptRef := "refs/backup-backlog/" + now.Format("20060102-150405")
+	if _, err := gitOutput(gitRepo, "update-ref", keptRef, oldHead); err != nil {
+		return 0, "", fmt.Errorf("saving backlog ref: %w", err)
+	}
+
+	msg := fmt.Sprintf("backup squash %s: %d unpushed snapshots collapsed into one (previous history: %s at %s)",
+		now.Format("2006-01-02 15:04"), ahead, keptRef, shortSHA(oldHead))
+	squash, err := gitOutput(gitRepo, "-c", "user.name=Gas Town Daemon", "-c", "user.email=daemon@gastown.local",
+		"commit-tree", oldHead+"^{tree}", "-p", remoteHead, "-m", msg)
+	if err != nil {
+		return 0, "", fmt.Errorf("creating squash commit: %w", err)
+	}
+	if _, err := gitOutput(gitRepo, "update-ref", "-m", "jsonl_git_backup: squash unpushed backlog",
+		"refs/heads/"+branch, squash, oldHead); err != nil {
+		return 0, "", fmt.Errorf("moving %s to squash commit: %w", branch, err)
+	}
+	return ahead, keptRef, nil
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
+	}
+	return sha
+}
+
+// gitOutput runs a git command in gitRepo and returns its trimmed stdout.
+func gitOutput(gitRepo string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), gitCmdTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", gitRepo}, args...)...)
+	cmd.Env = gitChildEnv()
+	util.SetDetachedProcessGroup(cmd)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		sub := args[0] // name the subcommand, skipping "-c key=value" pairs
+		for i := 0; i < len(args); i++ {
+			if args[i] == "-c" {
+				i++
+				continue
+			}
+			sub = args[i]
+			break
+		}
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return "", fmt.Errorf("git %s: %s", sub, msg)
+		}
+		return "", fmt.Errorf("git %s: %w", sub, err)
+	}
+	return strings.TrimSpace(stdout.String()), nil
 }
 
 // gitChildEnv returns os.Environ() augmented with HOME/USER/LOGNAME/SSH_AUTH_SOCK
